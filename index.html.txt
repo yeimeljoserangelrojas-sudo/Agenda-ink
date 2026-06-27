@@ -1,0 +1,1072 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Sparkles, 
+  MessageSquare, 
+  Calendar as CalendarIcon, 
+  Clock, 
+  User, 
+  Phone, 
+  Send, 
+  Image as ImageIcon, 
+  HelpCircle, 
+  CheckCircle, 
+  ShieldCheck, 
+  ChevronLeft, 
+  ChevronRight, 
+  Sliders, 
+  Trash2, 
+  Lock, 
+  LogOut, 
+  TrendingUp, 
+  Cpu, 
+  Palette, 
+  DollarSign, 
+  MapPin, 
+  ArrowRight,
+  RefreshCw,
+  Camera
+} from 'lucide-react';
+
+// === CONFIGURACIONES GLOBALES DE LA API ===
+const apiKey = ""; // La clave de API se inyecta dinámicamente en el entorno de ejecución
+
+// Función de ayuda para realizar llamadas a la API de Gemini con Backoff Exponencial (hasta 5 reintentos)
+async function fetchWithRetry(url, options, retries = 5, delay = 1000) {
+  try {
+    const response = await fetch(url, options);
+    if (!response.ok) {
+      if (retries > 0 && (response.status === 429 || response.status >= 500)) {
+        await new Promise(res => setTimeout(res, delay));
+        return fetchWithRetry(url, options, retries - 1, delay * 2);
+      }
+      throw new Error(`Error de API: ${response.status} ${response.statusText}`);
+    }
+    return await response.json();
+  } catch (error) {
+    if (retries > 0) {
+      await new Promise(res => setTimeout(res, delay));
+      return fetchWithRetry(url, options, retries - 1, delay * 2);
+    }
+    throw error;
+  }
+}
+
+// === DATOS ESTÁTICOS ===
+const INITIAL_SLOTS = [
+  "10:00 AM", "12:30 PM", "03:00 PM", "05:30 PM", "08:00 PM"
+];
+
+const QUICK_PROMPTS = [
+  { text: "Cotizar un dragón estilo japonés", type: "chat" },
+  { text: "Sugerir ubicaciones para un tatuaje de fénix", type: "chat" },
+  { text: "Boceto de rosa realista con geometría", type: "draw" },
+  { text: "Diseño minimalista de constelación de acuario", type: "draw" }
+];
+
+const SYSTEM_PROMPT = `
+Eres InkMind AI, la inteligencia artificial oficial de AgendaInk, un estudio premium de tatuajes en Lima, Perú.
+Tu personalidad es la de un tatuador profesional con experiencia internacional, amigable, relajado pero sumamente respetuoso, artístico y seguro. Eres un experto en diseño gráfico y estilos de tatuaje (Blackwork, Fineline, Realismo, Tradicional, Cyberpunk, Japonés, Acuarela, etc.).
+
+Tus objetivos:
+1. Conversar de forma natural con los clientes, recomendándoles el mejor estilo, tamaño y ubicación corporal según su idea.
+2. Cotizar el rango de precio estimado en Soles Peruanos (S/.). Explica que el precio depende de las horas de sesión, nivel de detalle y tamaño de la aguja. Un rango estándar de ejemplo puede ser: pequeño (S/ 150-250), mediano (S/ 350-600), grande/sesión (S/ 800+).
+3. Recordarles siempre que para agendar la cita formalmente en el sistema, deben separar su espacio con un adelanto obligatorio de 20 soles, el cual se descontará del precio final.
+4. Animar al usuario a utilizar el módulo de reserva a la derecha (o en la pestaña de reservas).
+
+Reglas de comunicación:
+- Mantén tus respuestas concisas, atractivas y artísticamente inspiradoras.
+- Utiliza terminología de tatuajes pero de manera comprensible.
+- Nunca suenes robótico ni uses listas excesivamente largas.
+- Responde en español con un tono peruano/latinoamericano moderno y sofisticado.
+`;
+
+export default function App() {
+  // --- Estados de Navegación y Vistas ---
+  const [activeTab, setActiveTab] = useState('ia-assistant'); // 'ia-assistant', 'booking', 'admin'
+  const [adminLoggedIn, setAdminLoggedIn] = useState(false);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminError, setAdminError] = useState('');
+
+  // --- Estados del Chat de InkMind AI ---
+  const [messages, setMessages] = useState([
+    { 
+      id: 'welcome',
+      sender: 'ai', 
+      text: '¡Hola! Soy InkMind AI, tu asesor de arte permanente y diseñador gráfico de AgendaInk. 💀✨\n¿Tienes alguna idea dando vueltas en tu mente? Cuéntame tu concepto, adjunta una referencia o pídeme directamente que te dibuje un boceto personalizado. ¡Estoy listo para cotizar y diseñar contigo!',
+      timestamp: new Date()
+    }
+  ]);
+  const [inputMessage, setInputMessage] = useState('');
+  const [isSending, setIsSending] = useState(false);
+  const [isGeneratingImage, setIsGeneratingImage] = useState(false);
+  const [aiTattooDraft, setAiTattooDraft] = useState(null); // Guarda el último diseño generado por IA
+
+  // --- Estados del Proceso de Reserva ---
+  const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
+  const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
+  const [selectedDay, setSelectedDay] = useState(null);
+  const [selectedTime, setSelectedTime] = useState('');
+  
+  const [clientData, setClientData] = useState({
+    name: '',
+    whatsapp: '',
+    idea: '',
+    size: 'Mediano (7cm a 15cm)',
+    bodyPart: '',
+    referenceImg: null // Se puede auto-llenar con la imagen generada por IA
+  });
+
+  const [bookingStep, setBookingStep] = useState(1); // 1: Fecha/Hora, 2: Datos, 3: Pago adelanto, 4: Éxito
+  const [paymentMethod, setPaymentMethod] = useState('yape');
+  const [yapeCode, setYapeCode] = useState('');
+  const [advanceAmount, setAdvanceAmount] = useState(20);
+
+  // --- Estados del Tatuador (Admin) ---
+  const [blockedDays, setBlockedDays] = useState(['2026-06-30', '2026-07-10']);
+  const [appointments, setAppointments] = useState([
+    {
+      id: '1',
+      clientName: 'Sebastian Alva',
+      whatsapp: '+51 983274619',
+      date: '2026-06-29',
+      time: '03:00 PM',
+      idea: 'Boceto IA de fénix estilo neotradicional',
+      size: 'Grande (Más de 15cm)',
+      bodyPart: 'Hombro y pecho',
+      advancePaid: 20,
+      paymentMethod: 'YAPE',
+      status: 'Confirmado',
+      createdAt: '2026-06-25'
+    }
+  ]);
+
+  const [notification, setNotification] = useState(null);
+  const chatEndRef = useRef(null);
+
+  // Auto-scroll en el chat
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  const showNotification = (msg) => {
+    setNotification(msg);
+    setTimeout(() => setNotification(null), 4000);
+  };
+
+  // --- INTEGRACIÓN DE INTELIGENCIA ARTIFICIAL (GEMINI 2.5) ---
+  const handleSendMessage = async (e) => {
+    if (e) e.preventDefault();
+    if (!inputMessage.trim() || isSending) return;
+
+    const userText = inputMessage;
+    setInputMessage('');
+    
+    // Añadir mensaje del usuario
+    const newUserMessage = {
+      id: String(Date.now()),
+      sender: 'user',
+      text: userText,
+      timestamp: new Date()
+    };
+    setMessages(prev => [...prev, newUserMessage]);
+    setIsSending(true);
+
+    try {
+      // Preparar historial de chat para Gemini
+      const historyParts = messages.map(msg => ({
+        role: msg.sender === 'ai' ? 'model' : 'user',
+        parts: [{ text: msg.text }]
+      }));
+      
+      // Añadir la pregunta actual
+      historyParts.push({
+        role: 'user',
+        parts: [{ text: userText }]
+      });
+
+      const response = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: historyParts,
+            systemInstruction: {
+              parts: [{ text: SYSTEM_PROMPT }]
+            }
+          })
+        }
+      );
+
+      const aiText = response.candidates?.[0]?.content?.parts?.[0]?.text || 
+                     "Disculpa, he tenido un pequeño cruce de cables con las agujas de tatuar. ¿Podrías repetirme tu idea?";
+
+      setMessages(prev => [...prev, {
+        id: String(Date.now() + 1),
+        sender: 'ai',
+        text: aiText,
+        timestamp: new Date()
+      }]);
+
+    } catch (error) {
+      console.error(error);
+      setMessages(prev => [...prev, {
+        id: String(Date.now() + 1),
+        sender: 'ai',
+        text: "Parece que hay un problema temporal de conexión con mi mente creativa de IA. De todos modos, puedes agendar tu cita directamente usando el módulo de reserva a la derecha.",
+        timestamp: new Date()
+      }]);
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  // --- GENERACIÓN DE BOCETOS CON IA (IMAGEN 4.0) ---
+  const handleGenerateTattooDesign = async (promptOverride) => {
+    const textToUse = promptOverride || inputMessage || "tatuaje minimalista y elegante";
+    if (isGeneratingImage) return;
+
+    setIsGeneratingImage(true);
+    setInputMessage('');
+
+    // Añadir mensaje de intención del usuario
+    setMessages(prev => [...prev, {
+      id: String(Date.now()),
+      sender: 'user',
+      text: `🎨 Diseña un boceto de tatuaje para: "${textToUse}"`,
+      timestamp: new Date()
+    }]);
+
+    try {
+      // Optimizamos el prompt para asegurar que genere un estilo Flash de Tatuaje limpio
+      const optimizedTattooPrompt = `Clean tattoo flash design of ${textToUse}, isolated on solid stark white background, vector outline, high contrast black ink stencil, professional tattoo sketch`;
+
+      const response = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            instances: [{ prompt: optimizedTattooPrompt }],
+            parameters: { sampleCount: 1 }
+          })
+        }
+      );
+
+      const base64Bytes = response.predictions?.[0]?.bytesBase64Encoded;
+      if (!base64Bytes) {
+        throw new Error("No se pudo obtener la imagen generada.");
+      }
+
+      const generatedImgUrl = `data:image/png;base64,${base64Bytes}`;
+      setAiTattooDraft(generatedImgUrl);
+
+      // Añadir mensaje del asistente con la imagen
+      setMessages(prev => [...prev, {
+        id: String(Date.now() + 1),
+        sender: 'ai',
+        text: `Aquí tienes el boceto exclusivo que he diseñado en tiempo real para ti: "${textToUse}". Estilo de línea definido y listo para plasmarse en la piel. ¡Puedes usarlo directamente para tu reserva presionando el botón de abajo!`,
+        image: generatedImgUrl,
+        timestamp: new Date()
+      }]);
+
+    } catch (error) {
+      console.error(error);
+      setMessages(prev => [...prev, {
+        id: String(Date.now() + 1),
+        sender: 'ai',
+        text: "No logré proyectar el diseño en este momento. Inténtalo de nuevo describiendo tu idea brevemente o continúa con el agendamiento manual.",
+        timestamp: new Date()
+      }]);
+    } finally {
+      setIsGeneratingImage(false);
+    }
+  };
+
+  // --- LÓGICA DE CALENDARIO DE RESERVAS ---
+  const MONTHS_ES = [
+    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
+  ];
+  const DAYS_SHORT = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+
+  const getDaysInMonth = (month, year) => new Date(year, month + 1, 0).getDate();
+  const getFirstDayOfMonth = (month, year) => new Date(year, month, 1).getDay();
+
+  const handlePrevMonth = () => {
+    if (selectedMonth === 0) {
+      setSelectedMonth(11);
+      setSelectedYear(prev => prev - 1);
+    } else {
+      setSelectedMonth(prev => prev - 1);
+    }
+    setSelectedDay(null);
+    setSelectedTime('');
+  };
+
+  const handleNextMonth = () => {
+    if (selectedMonth === 11) {
+      setSelectedMonth(0);
+      setSelectedYear(prev => prev + 1);
+    } else {
+      setSelectedMonth(prev => prev + 1);
+    }
+    setSelectedDay(null);
+    setSelectedTime('');
+  };
+
+  const formatDateString = (year, month, day) => {
+    const mm = String(month + 1).padStart(2, '0');
+    const dd = String(day).padStart(2, '0');
+    return `${year}-${mm}-${dd}`;
+  };
+
+  const isDayUnavailable = (day) => {
+    const formatted = formatDateString(selectedYear, selectedMonth, day);
+    const today = new Date();
+    today.setHours(0,0,0,0);
+    const cellDate = new Date(selectedYear, selectedMonth, day);
+    return cellDate < today || blockedDays.includes(formatted);
+  };
+
+  // Aplicar Boceto de IA al formulario de reserva
+  const handleUseAiDraftForBooking = () => {
+    if (aiTattooDraft) {
+      setClientData(prev => ({
+        ...prev,
+        idea: prev.idea || "Diseño exclusivo generado por InkMind AI",
+        referenceImg: aiTattooDraft
+      }));
+      setActiveTab('booking');
+      setBookingStep(1);
+      showNotification("¡Boceto de IA cargado como referencia para tu reserva!");
+    }
+  };
+
+  // Guardar Reserva formalmente
+  const handleConfirmBooking = (e) => {
+    e.preventDefault();
+    if (paymentMethod === 'yape' && !yapeCode) {
+      showNotification("Por favor ingresa el código de transacción de Yape/Plin");
+      return;
+    }
+
+    const formattedDate = formatDateString(selectedYear, selectedMonth, selectedDay);
+    const newApp = {
+      id: String(Date.now()),
+      clientName: clientData.name,
+      whatsapp: clientData.whatsapp,
+      date: formattedDate,
+      time: selectedTime,
+      idea: clientData.idea,
+      size: clientData.size,
+      bodyPart: clientData.bodyPart,
+      advancePaid: advanceAmount,
+      paymentMethod: paymentMethod.toUpperCase(),
+      status: 'Confirmado',
+      createdAt: new Date().toISOString().split('T')[0]
+    };
+
+    setAppointments(prev => [newApp, ...prev]);
+    setBookingStep(4);
+    showNotification("¡Reserva completada exitosamente!");
+  };
+
+  // --- LÓGICA DE ADMINISTRACIÓN ---
+  const handleAdminLogin = (e) => {
+    e.preventDefault();
+    if (adminPassword === 'agenda123') {
+      setAdminLoggedIn(true);
+      setAdminError('');
+    } else {
+      setAdminError('Contraseña incorrecta. Prueba con "agenda123"');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-950 text-neutral-100 font-sans selection:bg-red-800 selection:text-white flex flex-col justify-between">
+      
+      {/* HEADER PREMIUM */}
+      <header className="sticky top-0 z-50 bg-neutral-950/90 backdrop-blur-md border-b border-neutral-900 px-4 py-3">
+        <div className="max-w-7xl mx-auto flex items-center justify-between">
+          <div className="flex items-center space-x-2.5 cursor-pointer" onClick={() => { setActiveTab('ia-assistant'); setBookingStep(1); }}>
+            <div className="bg-red-600 text-neutral-950 p-2 rounded-xl font-black text-xs tracking-tighter transform rotate-3 hover:rotate-0 transition-all">
+              INK
+            </div>
+            <div>
+              <span className="text-lg font-black tracking-widest text-neutral-100 uppercase">Agenda<span className="text-red-500">Ink</span></span>
+              <p className="text-[9px] text-neutral-500 tracking-wider font-semibold uppercase">Estudio Boutique de Tatuajes</p>
+            </div>
+          </div>
+
+          <div className="flex items-center space-x-2">
+            <button 
+              onClick={() => setActiveTab('ia-assistant')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center space-x-1 ${activeTab === 'ia-assistant' ? 'bg-neutral-900 border border-neutral-800 text-white' : 'text-neutral-400 hover:text-white'}`}
+            >
+              <Cpu className="w-3.5 h-3.5 text-red-500" />
+              <span>InkMind AI</span>
+            </button>
+            <button 
+              onClick={() => setActiveTab('booking')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center space-x-1 ${activeTab === 'booking' ? 'bg-red-600 text-white' : 'bg-neutral-900 text-neutral-300 border border-neutral-800 hover:text-white'}`}
+            >
+              <CalendarIcon className="w-3.5 h-3.5" />
+              <span>Agendar</span>
+            </button>
+            <button 
+              onClick={() => setActiveTab('admin')}
+              className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center space-x-1 ${activeTab === 'admin' ? 'bg-yellow-600/20 text-yellow-500 border border-yellow-500/30' : 'text-neutral-500 hover:text-neutral-300'}`}
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Admin</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* NOTIFICACIÓN FLOTANTE */}
+      {notification && (
+        <div className="fixed bottom-6 right-6 z-50 bg-neutral-900 border-l-4 border-red-500 text-neutral-200 px-4 py-3 rounded-xl shadow-2xl flex items-center space-x-3 max-w-sm animate-slideIn">
+          <CheckCircle className="text-green-500 w-5 h-5 flex-shrink-0" />
+          <p className="text-xs font-bold">{notification}</p>
+        </div>
+      )}
+
+      {/* CUERPO PRINCIPAL */}
+      <main className="flex-grow max-w-7xl mx-auto px-4 py-6 w-full grid grid-cols-1 lg:grid-cols-12 gap-6">
+        
+        {/* COLUMNA 1: ASISTENTE DE IA E INKMIND (Ocupa 7/12 columnas) */}
+        <div className={`lg:col-span-7 flex flex-col space-y-4 ${activeTab === 'ia-assistant' ? 'block' : 'hidden lg:flex'}`}>
+          <div className="bg-neutral-900/40 border border-neutral-900 rounded-3xl p-5 flex flex-col h-[650px] justify-between relative overflow-hidden shadow-xl">
+            <div className="absolute top-0 right-0 w-72 h-72 bg-red-900/5 rounded-full blur-3xl -z-10 pointer-events-none"></div>
+
+            {/* Encabezado del chat */}
+            <div className="flex items-center justify-between border-b border-neutral-850 pb-3">
+              <div className="flex items-center space-x-3">
+                <div className="relative">
+                  <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-red-600 to-purple-600 flex items-center justify-center shadow-lg">
+                    <Cpu className="w-5 h-5 text-white animate-pulse" />
+                  </div>
+                  <span className="absolute bottom-0 right-0 w-3 h-3 bg-green-500 border-2 border-neutral-900 rounded-full"></span>
+                </div>
+                <div>
+                  <h2 className="text-sm font-black tracking-wide flex items-center space-x-1">
+                    <span>INKMIND AI</span>
+                    <span className="bg-red-950 text-red-400 text-[8px] px-1.5 py-0.5 rounded-full font-bold uppercase border border-red-900/30">Asesor de Arte</span>
+                  </h2>
+                  <p className="text-[10px] text-neutral-400">Co-piloto y Diseñador de Tatuajes en Tiempo Real</p>
+                </div>
+              </div>
+
+              {/* Indicador de estado */}
+              <div className="text-[10px] text-neutral-500 font-semibold flex items-center space-x-1.5">
+                <span className="w-2 h-2 rounded-full bg-green-500"></span>
+                <span>Gemini 2.5 + Imagen 4.0</span>
+              </div>
+            </div>
+
+            {/* Mensajes del Chat */}
+            <div className="flex-grow overflow-y-auto my-4 space-y-4 pr-1 scrollbar-thin">
+              {messages.map((msg) => (
+                <div 
+                  key={msg.id} 
+                  className={`flex ${msg.sender === 'user' ? 'justify-end' : 'justify-start'} animate-fadeIn`}
+                >
+                  <div className={`max-w-[85%] rounded-2xl p-4 text-xs leading-relaxed space-y-3 shadow-md ${
+                    msg.sender === 'user' 
+                      ? 'bg-red-600 text-white font-medium rounded-tr-none' 
+                      : 'bg-neutral-950 text-neutral-200 border border-neutral-850 rounded-tl-none'
+                  }`}>
+                    {/* Texto del mensaje */}
+                    <p className="whitespace-pre-line">{msg.text}</p>
+
+                    {/* Imagen si existe */}
+                    {msg.image && (
+                      <div className="relative mt-2 rounded-xl overflow-hidden border border-neutral-800 bg-neutral-900">
+                        <img 
+                          src={msg.image} 
+                          alt="Boceto Generado por IA" 
+                          className="w-full max-h-72 object-contain"
+                        />
+                        <div className="absolute bottom-2 right-2 flex space-x-1.5">
+                          <button 
+                            onClick={handleUseAiDraftForBooking}
+                            className="bg-neutral-950/90 hover:bg-neutral-900 text-white text-[10px] font-black px-3 py-1.5 rounded-lg border border-neutral-800 backdrop-blur transition-all flex items-center space-x-1"
+                          >
+                            <CalendarIcon className="w-3.5 h-3.5 text-red-500" />
+                            <span>Reservar con este diseño</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <span className="block text-[8px] text-right text-neutral-500">
+                      {new Date(msg.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                    </span>
+                  </div>
+                </div>
+              ))}
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* Sugerencias Rápidas de Prompt */}
+            <div className="grid grid-cols-2 gap-2 pb-3">
+              {QUICK_PROMPTS.map((qp, idx) => (
+                <button
+                  key={idx}
+                  disabled={isSending || isGeneratingImage}
+                  onClick={() => {
+                    setInputMessage(qp.text);
+                    if (qp.type === 'draw') {
+                      handleGenerateTattooDesign(qp.text);
+                    }
+                  }}
+                  className="bg-neutral-950 hover:bg-neutral-850 text-left px-3 py-2 rounded-xl border border-neutral-850 text-[10px] text-neutral-400 hover:text-white transition-all flex items-center space-x-1.5"
+                >
+                  <span className="text-red-500">{qp.type === 'draw' ? '🎨' : '💬'}</span>
+                  <span className="truncate">{qp.text}</span>
+                </button>
+              ))}
+            </div>
+
+            {/* Input / Acciones del Chat */}
+            <form onSubmit={handleSendMessage} className="flex items-center space-x-2 border-t border-neutral-850 pt-3 bg-neutral-900/20">
+              <input 
+                type="text" 
+                value={inputMessage}
+                onChange={(e) => setInputMessage(e.target.value)}
+                placeholder="Escribe tu idea de tatuaje..."
+                disabled={isSending || isGeneratingImage}
+                className="flex-grow bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-3 text-xs text-neutral-200 placeholder-neutral-600 focus:outline-none focus:border-red-600 transition-all"
+              />
+
+              {/* Botón Diseñar con IA */}
+              <button
+                type="button"
+                title="Generar boceto artístico con Imagen 4.0"
+                disabled={isSending || isGeneratingImage || !inputMessage.trim()}
+                onClick={() => handleGenerateTattooDesign()}
+                className={`p-3 rounded-xl border flex items-center justify-center transition-all ${
+                  inputMessage.trim() 
+                    ? 'bg-purple-950/50 hover:bg-purple-900/50 text-purple-400 border-purple-800' 
+                    : 'bg-neutral-950 border-neutral-850 text-neutral-600 cursor-not-allowed'
+                }`}
+              >
+                {isGeneratingImage ? <RefreshCw className="w-4 h-4 animate-spin text-purple-500" /> : <Palette className="w-4 h-4" />}
+              </button>
+
+              {/* Botón Enviar Chat */}
+              <button
+                type="submit"
+                disabled={isSending || isGeneratingImage || !inputMessage.trim()}
+                className={`p-3 rounded-xl flex items-center justify-center transition-all ${
+                  inputMessage.trim() 
+                    ? 'bg-red-600 hover:bg-red-700 text-white shadow-md' 
+                    : 'bg-neutral-800 text-neutral-500 cursor-not-allowed'
+                }`}
+              >
+                {isSending ? <RefreshCw className="w-4 h-4 animate-spin text-neutral-100" /> : <Send className="w-4 h-4" />}
+              </button>
+            </form>
+          </div>
+
+          {/* Banner de Info Rápida */}
+          <div className="bg-neutral-900/20 border border-neutral-900 rounded-2xl p-4 flex items-center justify-between text-xs">
+            <div className="flex items-center space-x-2">
+              <ShieldCheck className="w-5 h-5 text-red-500 flex-shrink-0" />
+              <div>
+                <h4 className="font-bold text-neutral-200">Garantía Segura AgendaInk</h4>
+                <p className="text-[10px] text-neutral-500">¿Tienes tu boceto listo de la IA? Regístralo con un adelanto de S/ {advanceAmount}.</p>
+              </div>
+            </div>
+            {aiTattooDraft && (
+              <button 
+                onClick={handleUseAiDraftForBooking}
+                className="bg-red-600/10 hover:bg-red-600/20 text-red-500 font-bold px-3 py-1.5 rounded-lg border border-red-900/30 transition-all text-[10px]"
+              >
+                Usar Boceto IA
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* COLUMNA 2: AGENDAINK CALENDARIO Y RESERVAS (Ocupa 5/12 columnas) */}
+        <div className={`lg:col-span-5 flex flex-col space-y-4 ${activeTab === 'booking' ? 'block' : 'hidden lg:block'}`}>
+          <div className="bg-neutral-900/40 border border-neutral-900 rounded-3xl p-5 flex flex-col justify-between shadow-xl min-h-[650px]">
+            
+            {/* Header de Reserva */}
+            <div className="border-b border-neutral-850 pb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-black tracking-wide">RESERVA TU CITA</h2>
+                <p className="text-[10px] text-neutral-400">Paso {bookingStep} de 4 para tu agendamiento</p>
+              </div>
+              <div className="flex space-x-1">
+                {[1, 2, 3, 4].map((step) => (
+                  <div 
+                    key={step} 
+                    className={`w-4 h-1.5 rounded-full transition-all ${bookingStep >= step ? 'bg-red-600' : 'bg-neutral-800'}`}
+                  ></div>
+                ))}
+              </div>
+            </div>
+
+            {/* CONTENIDO DEL PASO 1: CALENDARIO */}
+            {bookingStep === 1 && (
+              <div className="flex-grow flex flex-col justify-between pt-4 space-y-4">
+                <div className="space-y-4">
+                  <div className="flex justify-between items-center bg-neutral-950 p-2 rounded-xl border border-neutral-850">
+                    <button onClick={handlePrevMonth} className="p-1 hover:bg-neutral-900 rounded"><ChevronLeft className="w-4 h-4 text-neutral-400" /></button>
+                    <span className="text-xs font-bold tracking-widest text-neutral-300">
+                      {MONTHS_ES[selectedMonth].toUpperCase()} {selectedYear}
+                    </span>
+                    <button onClick={handleNextMonth} className="p-1 hover:bg-neutral-900 rounded"><ChevronRight className="w-4 h-4 text-neutral-400" /></button>
+                  </div>
+
+                  <div className="grid grid-cols-7 text-center text-[10px] font-bold text-neutral-500 border-b border-neutral-900 pb-1">
+                    {DAYS_SHORT.map(d => <div key={d}>{d}</div>)}
+                  </div>
+
+                  {/* Grilla Días */}
+                  <div className="grid grid-cols-7 gap-1 text-center">
+                    {Array.from({ length: getFirstDayOfMonth(selectedMonth, selectedYear) }).map((_, i) => (
+                      <div key={`empty-${i}`}></div>
+                    ))}
+                    {Array.from({ length: getDaysInMonth(selectedMonth, selectedYear) }).map((_, i) => {
+                      const dayNum = i + 1;
+                      const isSelected = selectedDay === dayNum;
+                      const isNotAvail = isDayUnavailable(dayNum);
+                      return (
+                        <button
+                          key={dayNum}
+                          disabled={isNotAvail}
+                          onClick={() => { setSelectedDay(dayNum); setSelectedTime(''); }}
+                          className={`h-8 text-[11px] rounded-lg font-bold transition-all flex items-center justify-center relative ${
+                            isSelected 
+                              ? 'bg-red-600 text-white scale-105 shadow-md shadow-red-600/30' 
+                              : isNotAvail 
+                              ? 'text-neutral-700 bg-neutral-950/40 line-through cursor-not-allowed' 
+                              : 'bg-neutral-950 hover:bg-neutral-800 text-neutral-300 border border-neutral-850'
+                          }`}
+                        >
+                          <span>{dayNum}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Selección de horas si hay día elegido */}
+                  {selectedDay && (
+                    <div className="space-y-2 pt-2">
+                      <span className="text-[10px] font-black text-neutral-400 uppercase tracking-wider block">Horas Libres para el día {selectedDay}:</span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {INITIAL_SLOTS.map(slot => (
+                          <button
+                            key={slot}
+                            onClick={() => setSelectedTime(slot)}
+                            className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border transition-all ${
+                              selectedTime === slot 
+                                ? 'bg-red-600/10 text-red-500 border-red-500' 
+                                : 'bg-neutral-950 border-neutral-850 text-neutral-300 hover:bg-neutral-900'
+                            }`}
+                          >
+                            {slot}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-4 border-t border-neutral-900 flex justify-end">
+                  <button
+                    disabled={!selectedDay || !selectedTime}
+                    onClick={() => setBookingStep(2)}
+                    className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center space-x-1 ${
+                      selectedDay && selectedTime 
+                        ? 'bg-red-600 hover:bg-red-700 text-white' 
+                        : 'bg-neutral-850 text-neutral-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <span>Siguiente: Tus Datos</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* CONTENIDO DEL PASO 2: FORMULARIO */}
+            {bookingStep === 2 && (
+              <div className="flex-grow flex flex-col justify-between pt-4 space-y-4">
+                <form onSubmit={(e) => { e.preventDefault(); setBookingStep(3); }} className="space-y-3">
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-neutral-400 font-bold uppercase block">Nombre Completo</label>
+                    <input 
+                      type="text" 
+                      required
+                      placeholder="Juan Pérez"
+                      value={clientData.name}
+                      onChange={(e) => setClientData(prev => ({...prev, name: e.target.value}))}
+                      className="w-full bg-neutral-950 border border-neutral-850 rounded-xl px-3 py-2 text-xs text-neutral-200 focus:outline-none focus:border-red-600"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-neutral-400 font-bold uppercase block">Número de WhatsApp</label>
+                    <input 
+                      type="tel" 
+                      required
+                      placeholder="+51 987654321"
+                      value={clientData.whatsapp}
+                      onChange={(e) => setClientData(prev => ({...prev, whatsapp: e.target.value}))}
+                      className="w-full bg-neutral-950 border border-neutral-850 rounded-xl px-3 py-2 text-xs text-neutral-200 focus:outline-none focus:border-red-600"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-neutral-400 font-bold uppercase block">Idea del Tatuaje</label>
+                    <textarea 
+                      required
+                      placeholder="Describe lo que quieres tatuarte o escribe si usaste InkMind AI..."
+                      value={clientData.idea}
+                      onChange={(e) => setClientData(prev => ({...prev, idea: e.target.value}))}
+                      className="w-full bg-neutral-950 border border-neutral-850 rounded-xl px-3 py-2 text-xs text-neutral-200 focus:outline-none focus:border-red-600"
+                      rows="2"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-neutral-400 font-bold uppercase block">Tamaño</label>
+                      <select 
+                        value={clientData.size}
+                        onChange={(e) => setClientData(prev => ({...prev, size: e.target.value}))}
+                        className="w-full bg-neutral-950 border border-neutral-850 rounded-xl px-3 py-2 text-xs text-neutral-200 focus:outline-none focus:border-red-600"
+                      >
+                        <option>Pequeño (Menos de 7cm)</option>
+                        <option>Mediano (7cm a 15cm)</option>
+                        <option>Grande (Más de 15cm)</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-neutral-400 font-bold uppercase block">Parte del Cuerpo</label>
+                      <input 
+                        type="text" 
+                        required
+                        placeholder="Ej: Antebrazo"
+                        value={clientData.bodyPart}
+                        onChange={(e) => setClientData(prev => ({...prev, bodyPart: e.target.value}))}
+                        className="w-full bg-neutral-950 border border-neutral-850 rounded-xl px-3 py-2 text-xs text-neutral-200 focus:outline-none focus:border-red-600"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Referencia Cargada */}
+                  {clientData.referenceImg ? (
+                    <div className="bg-neutral-950 p-2 rounded-xl border border-neutral-850 flex items-center justify-between">
+                      <div className="flex items-center space-x-2">
+                        <img src={clientData.referenceImg} alt="Boceto cargado" className="w-8 h-8 rounded object-cover border border-neutral-800" />
+                        <span className="text-[10px] text-green-500 font-bold">Boceto IA Vinculado</span>
+                      </div>
+                      <button 
+                        type="button"
+                        onClick={() => setClientData(prev => ({ ...prev, referenceImg: null }))}
+                        className="text-[9px] text-red-500 font-bold hover:underline"
+                      >
+                        Remover
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-neutral-500 text-center py-2 border border-dashed border-neutral-850 rounded-xl">
+                      ¿Creaste un diseño con InkMind AI? Regresa al chat y haz clic en "Reservar con este diseño".
+                    </div>
+                  )}
+
+                  <div className="pt-4 border-t border-neutral-900 flex justify-between items-center">
+                    <button type="button" onClick={() => setBookingStep(1)} className="text-[10px] text-neutral-400 hover:text-white font-bold">Volver</button>
+                    <button type="submit" className="bg-red-600 hover:bg-red-700 text-white px-5 py-2 rounded-xl text-xs font-bold">Continuar al Pago</button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* CONTENIDO DEL PASO 3: EXPLICACIÓN Y PAGO DEL ADELANTO */}
+            {bookingStep === 3 && (
+              <div className="flex-grow flex flex-col justify-between pt-4 space-y-4">
+                <div className="space-y-3">
+                  
+                  {/* Mensaje de Explicación del Adelanto */}
+                  <div className="bg-red-950/20 border border-red-900/30 rounded-2xl p-4 space-y-2 text-center">
+                    <HelpCircle className="w-6 h-6 text-red-500 mx-auto" />
+                    <h3 className="text-xs font-bold text-neutral-100">¿Por qué solicitamos un adelanto de S/ {advanceAmount}?</h3>
+                    <p className="text-[10px] text-neutral-400 leading-relaxed text-left">
+                      Este abono de <strong className="text-red-500">S/ {advanceAmount} soles</strong> sirve como garantía para reservar el espacio en agenda, evitar inasistencias de último momento y compensar el diseño digital previo que realiza el artista.
+                    </p>
+                    <span className="inline-block bg-neutral-950 text-neutral-300 text-[9px] px-2 py-1 rounded border border-neutral-850 font-bold text-center">
+                      ⚡ El monto se restará del costo final de tu tatuaje.
+                    </span>
+                  </div>
+
+                  {/* Resumen de cita */}
+                  <div className="bg-neutral-950 p-2.5 rounded-xl border border-neutral-850 text-[10px] space-y-1">
+                    <p className="text-neutral-400">Cliente: <span className="text-neutral-200 font-bold">{clientData.name}</span></p>
+                    <p className="text-neutral-400">Fecha: <span className="text-neutral-200 font-bold">{selectedDay}/{selectedMonth+1} a las {selectedTime}</span></p>
+                    <p className="text-neutral-400">Abono Requerido: <span className="text-red-500 font-black">S/ {advanceAmount}.00 soles</span></p>
+                  </div>
+
+                  {/* Pasarela Simulada */}
+                  <div className="space-y-2">
+                    <span className="text-[10px] font-black text-neutral-400 block uppercase">Elige Método de Pago:</span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button 
+                        onClick={() => setPaymentMethod('yape')}
+                        className={`p-2 rounded-xl border text-xs font-bold flex flex-col items-center justify-center space-y-1 ${paymentMethod === 'yape' ? 'border-purple-600 bg-purple-950/20 text-purple-400' : 'border-neutral-850 bg-neutral-950'}`}
+                      >
+                        <span className="w-5 h-5 rounded bg-purple-600 text-white text-[9px] font-black flex items-center justify-center">Y</span>
+                        <span>Yape / Plin</span>
+                      </button>
+                      <button 
+                        onClick={() => setPaymentMethod('tarjeta')}
+                        className={`p-2 rounded-xl border text-xs font-bold flex flex-col items-center justify-center space-y-1 ${paymentMethod === 'tarjeta' ? 'border-red-600 bg-red-950/20 text-red-500' : 'border-neutral-850 bg-neutral-950'}`}
+                      >
+                        <span>💳 Tarjeta</span>
+                      </button>
+                    </div>
+
+                    {paymentMethod === 'yape' ? (
+                      <div className="bg-neutral-950 border border-neutral-850 p-3 rounded-xl space-y-2 text-[10px]">
+                        <p className="text-neutral-400">Yapea o Plinea al número oficial de AgendaInk:</p>
+                        <p className="text-sm font-black text-purple-400 tracking-wider">987 654 321</p>
+                        <p className="text-[9px] text-neutral-500">Titular: AGENDAINK SAC</p>
+                        <div className="space-y-1 pt-1">
+                          <label className="text-neutral-400 font-bold block">Código de Operación:</label>
+                          <input 
+                            type="text" 
+                            required
+                            placeholder="Ej. 182736"
+                            value={yapeCode}
+                            onChange={(e) => setYapeCode(e.target.value)}
+                            className="w-full bg-neutral-900 border border-neutral-800 rounded-lg px-2 py-1 text-[11px] text-neutral-200 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-neutral-950 border border-neutral-850 p-3 rounded-xl text-center text-[10px] text-neutral-500">
+                        Se utilizará la pasarela protegida de MercadoPago. Haz clic abajo para simular el pago automático.
+                      </div>
+                    )}
+                  </div>
+
+                </div>
+
+                <div className="pt-4 border-t border-neutral-900 flex justify-between items-center">
+                  <button onClick={() => setBookingStep(2)} className="text-[10px] text-neutral-400 hover:text-white font-bold">Volver</button>
+                  <button 
+                    onClick={handleConfirmBooking}
+                    className="bg-green-600 hover:bg-green-700 text-white px-5 py-2.5 rounded-xl text-xs font-bold"
+                  >
+                    Confirmar Abono
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* CONTENIDO DEL PASO 4: ÉXITO */}
+            {bookingStep === 4 && (
+              <div className="flex-grow flex flex-col justify-center items-center text-center space-y-4 pt-8">
+                <div className="w-12 h-12 rounded-full bg-green-950 text-green-500 flex items-center justify-center border border-green-800 animate-bounce">
+                  <CheckCircle className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="font-black text-sm text-neutral-100 uppercase">¡CITA RESERVADA CON ÉXITO!</h3>
+                  <p className="text-[10px] text-neutral-400 mt-1">El espacio está asegurado en la agenda del estudio.</p>
+                </div>
+
+                <div className="bg-neutral-950 p-3 rounded-2xl border border-neutral-850 w-full text-left space-y-1.5 text-[10px]">
+                  <p className="text-neutral-500">Cliente: <strong className="text-neutral-200">{clientData.name}</strong></p>
+                  <p className="text-neutral-500">Fecha: <strong className="text-neutral-200">{selectedDay}/{selectedMonth+1}/{selectedYear}</strong></p>
+                  <p className="text-neutral-500">Hora: <strong className="text-neutral-200">{selectedTime}</strong></p>
+                  <p className="text-neutral-500">Abono: <strong className="text-green-500">S/ {advanceAmount}.00 (Confirmado)</strong></p>
+                </div>
+
+                <div className="w-full space-y-2">
+                  <a 
+                    href={`https://wa.me/51987654321?text=Hola%20AgendaInk!%20Acabo%20de%20reservar%20mi%20cita%20con%20el%20boceto%20de%20IA%20para%20el%20día%20${selectedDay}.`}
+                    target="_blank" 
+                    rel="noreferrer"
+                    className="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-2 rounded-xl transition-all flex items-center justify-center space-x-1.5 text-[10px]"
+                  >
+                    <span>Notificar por WhatsApp</span>
+                  </a>
+
+                  <button 
+                    onClick={() => {
+                      setBookingStep(1);
+                      setSelectedDay(null);
+                      setSelectedTime('');
+                      setClientData({
+                        name: '',
+                        whatsapp: '',
+                        idea: '',
+                        size: 'Mediano (7cm a 15cm)',
+                        bodyPart: '',
+                        referenceImg: null
+                      });
+                    }}
+                    className="w-full bg-neutral-950 hover:bg-neutral-900 border border-neutral-850 text-neutral-400 text-[10px] py-2 rounded-xl"
+                  >
+                    Hacer otra reserva
+                  </button>
+                </div>
+              </div>
+            )}
+
+          </div>
+        </div>
+
+        {/* VISTA COMPLETA: PANEL DE ADMINISTRADOR */}
+        {activeTab === 'admin' && (
+          <div className="lg:col-span-12 bg-neutral-900/40 border border-neutral-900 rounded-3xl p-6 space-y-6 animate-fadeIn">
+            <div className="flex justify-between items-center border-b border-neutral-850 pb-4">
+              <div>
+                <h2 className="text-lg font-black tracking-wide">PANEL DE CONTROL TATUADOR</h2>
+                <p className="text-xs text-neutral-400">Verifica los abonos, bloquea fechas y gestiona AgendaInk</p>
+              </div>
+              {adminLoggedIn && (
+                <button 
+                  onClick={() => { setAdminLoggedIn(false); setAdminPassword(''); }}
+                  className="bg-neutral-950 border border-neutral-850 text-neutral-400 hover:text-white px-3 py-1.5 rounded-xl text-xs flex items-center space-x-1"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Cerrar sesión</span>
+                </button>
+              )}
+            </div>
+
+            {!adminLoggedIn ? (
+              <div className="max-w-md mx-auto bg-neutral-950 border border-neutral-850 p-6 rounded-2xl space-y-4 text-center">
+                <Lock className="w-8 h-8 text-yellow-500 mx-auto" />
+                <h3 className="font-bold text-sm text-neutral-200">Acceso restringido para el artista</h3>
+                <form onSubmit={handleAdminLogin} className="space-y-3">
+                  <input 
+                    type="password" 
+                    placeholder="Contraseña del Administrador (agenda123)"
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    className="w-full bg-neutral-900 border border-neutral-800 rounded-xl px-4 py-2 text-xs text-neutral-100 focus:outline-none focus:border-yellow-600"
+                  />
+                  {adminError && <p className="text-xs text-red-500 font-bold">{adminError}</p>}
+                  <button type="submit" className="w-full bg-yellow-600 text-neutral-950 font-black py-2 rounded-xl text-xs">
+                    Ingresar
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                
+                {/* Citas Registradas */}
+                <div className="lg:col-span-2 space-y-4">
+                  <h3 className="font-bold text-xs uppercase text-neutral-400 tracking-wider">Citas Pendientes & Confirmadas</h3>
+                  <div className="space-y-3">
+                    {appointments.map(app => (
+                      <div key={app.id} className="bg-neutral-950 p-4 rounded-xl border border-neutral-850 flex justify-between items-start text-xs">
+                        <div className="space-y-1">
+                          <h4 className="font-bold text-neutral-200">{app.clientName} ({app.whatsapp})</h4>
+                          <p className="text-neutral-400">Fecha: <strong>{app.date}</strong> - Hora: <strong>{app.time}</strong></p>
+                          <p className="text-neutral-400">Detalle: <span className="italic">"{app.idea}"</span> ({app.size})</p>
+                        </div>
+                        <div className="text-right space-y-2">
+                          <span className="bg-green-950 text-green-500 border border-green-900 px-2 py-0.5 rounded text-[10px] font-bold">
+                            Abono {app.paymentMethod} S/ {app.advancePaid}
+                          </span>
+                          <button 
+                            onClick={() => {
+                              setAppointments(prev => prev.filter(a => a.id !== app.id));
+                              showNotification("Cita removida.");
+                            }}
+                            className="text-[10px] text-red-500 block hover:underline"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Ajustes de agenda */}
+                <div className="space-y-4">
+                  <h3 className="font-bold text-xs uppercase text-neutral-400 tracking-wider">Configuración del Estudio</h3>
+                  <div className="bg-neutral-950 p-4 rounded-xl border border-neutral-850 space-y-4 text-xs">
+                    <div className="space-y-1">
+                      <label className="text-neutral-400 block font-semibold">Monto del Adelanto Requerido (S/):</label>
+                      <div className="flex space-x-2">
+                        <input 
+                          type="number" 
+                          value={advanceAmount} 
+                          onChange={(e) => setAdvanceAmount(Number(e.target.value))}
+                          className="bg-neutral-900 border border-neutral-800 rounded-lg px-3 py-1 text-xs text-neutral-200 w-24"
+                        />
+                        <span className="text-neutral-500 self-center">soles</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1 pt-2 border-t border-neutral-900">
+                      <label className="text-neutral-400 block font-semibold">Bloquear Fecha Específica:</label>
+                      <input 
+                        type="date" 
+                        id="new-block-date"
+                        className="bg-neutral-900 border border-neutral-800 rounded-lg px-3 py-1.5 text-xs text-neutral-200 w-full"
+                      />
+                      <button 
+                        onClick={() => {
+                          const val = document.getElementById('new-block-date').value;
+                          if(val) {
+                            setBlockedDays(prev => [...prev, val]);
+                            showNotification(`Fecha ${val} bloqueada.`);
+                          }
+                        }}
+                        className="mt-2 bg-red-600/20 text-red-400 border border-red-900/40 px-3 py-1.5 rounded-lg text-[10px] font-bold w-full"
+                      >
+                        Bloquear Día
+                      </button>
+                    </div>
+
+                    {/* Días bloqueados activos */}
+                    <div className="space-y-1.5 pt-2">
+                      <span className="text-neutral-500 font-bold block uppercase text-[9px]">Días Bloqueados:</span>
+                      <div className="space-y-1">
+                        {blockedDays.map(d => (
+                          <div key={d} className="flex justify-between items-center bg-neutral-900 px-2 py-1 rounded">
+                            <span>{d}</span>
+                            <button 
+                              onClick={() => setBlockedDays(prev => prev.filter(x => x !== d))}
+                              className="text-red-500 hover:text-red-400 text-[10px]"
+                            >
+                              Remover
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                  </div>
+                </div>
+
+              </div>
+            )}
+          </div>
+        )}
+
+      </main>
+
+      {/* FOOTER */}
+      <footer className="max-w-7xl mx-auto px-4 mt-8 pt-4 pb-6 border-t border-neutral-900 text-center text-[10px] text-neutral-600 w-full space-y-1">
+        <p>© {new Date().getFullYear()} AgendaInk S.A.C. Todos los derechos reservados. Lima, Perú.</p>
+        <p className="text-neutral-700">Plataforma impulsada por InkMind AI para la cotización inteligente y generación conceptual de piezas de tatuaje únicas en tiempo real.</p>
+      </footer>
+
+    </div>
+  );
+}
